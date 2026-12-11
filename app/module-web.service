@@ -1,0 +1,33 @@
+[Unit]
+Description=module-web server (web edition of Module)
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=hatch
+WorkingDirectory=/home/hatch/module-web
+Environment=MODULE_WEB_DATA_DIR=/home/hatch/module-web/data
+Environment=MODULE_WEB_FRONTEND_DIR=/home/hatch/module-web/frontend
+Environment=MODULE_WEB_BIND=127.0.0.1:8077
+Environment=TZ=Asia/Shanghai
+Environment=MODULE_WEB_COOKIE_SECURE=1
+ExecStart=/home/hatch/module-web/target/release/module-web-server
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ReadWritePaths=/home/hatch/module-web/data
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#6366f1">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon@96.png">
+<link rel="apple-touch-icon" href="/icon@180.png">
+<title>Module · 今日聚焦</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background: #f6f7f9; color: #1f2430; padding: 16px 14px 40px; }
+  header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+  h1 { font-size: 19px; font-weight: 700; }
+  h1 small { display: block; font-size: 12px; font-weight: 400; color: #8a90a2; margin-top: 2px; }
+  a.full { font-size: 13px; color: #6366f1; text-decoration: none; border: 1px solid #d9dcff; background: #eef0ff; padding: 6px 10px; border-radius: 999px; white-space: nowrap; }
+  .chips { display: flex; gap: 8px; margin-bottom: 14px; }
+  .chip { flex: 1; background: #fff; border: 1px solid #e6e8ee; border-radius: 12px; padding: 8px 0; text-align: center; font-size: 12px; color: #8a90a2; }
+  .chip b { display: block; font-size: 18px; color: #1f2430; }
+  .chip.red b { color: #e5484d; }
+  .chip.amber b { color: #e8930c; }
+  .add { display: flex; gap: 8px; margin-bottom: 16px; }
+  .add input { flex: 1; border: 1px solid #dfe2ea; border-radius: 12px; padding: 11px 12px; font-size: 15px; background: #fff; outline: none; }
+  .add input:focus { border-color: #6366f1; }
+  .add button { border: 0; border-radius: 12px; background: #6366f1; color: #fff; font-size: 15px; padding: 0 18px; cursor: pointer; }
+  section { margin-bottom: 16px; }
+  h2 { font-size: 13px; color: #8a90a2; font-weight: 600; margin-bottom: 8px; letter-spacing: .04em; }
+  .card { background: #fff; border: 1px solid #e6e8ee; border-radius: 14px; overflow: hidden; }
+  .row { display: flex; align-items: center; gap: 10px; padding: 12px; border-top: 1px solid #f0f1f5; }
+  .row:first-child { border-top: 0; }
+  .row .txt { flex: 1; font-size: 15px; line-height: 1.35; word-break: break-word; }
+  .row .due { font-size: 12px; color: #8a90a2; white-space: nowrap; }
+  .row.overdue .due { color: #e5484d; font-weight: 600; }
+  .done { flex: none; width: 30px; height: 30px; border-radius: 50%; border: 1.5px solid #c9cdd8; background: #fff; color: #22a06b; font-size: 15px; cursor: pointer; line-height: 1; }
+  .done:active { background: #e7f7ef; }
+  .empty { background: #fff; border: 1px dashed #dfe2ea; border-radius: 14px; padding: 22px; text-align: center; color: #8a90a2; font-size: 14px; }
+  .err { color: #e5484d; font-size: 13px; text-align: center; padding: 10px; }
+  footer { text-align: center; color: #b6bac7; font-size: 12px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>今日聚焦<small id="dateline"></small></h1>
+  <a class="full" href="/">打开完整版 →</a>
+</header>
+<div class="chips">
+  <div class="chip red"><b id="c-overdue">–</b>已逾期</div>
+  <div class="chip amber"><b id="c-today">–</b>今天到期</div>
+  <div class="chip"><b id="c-tomorrow">–</b>明天到期</div>
+  <div class="chip"><b id="c-all">–</b>全部活跃</div>
+</div>
+<div class="add">
+  <input id="quick" type="text" placeholder="快速添加任务，回车确认" autocomplete="off">
+  <button id="addBtn" type="button">添加</button>
+</div>
+<main id="main"><div class="empty">加载中...</div></main>
+<div class="err" id="err"></div>
+<footer>Module Web · 每分钟自动刷新</footer>
+<script>
+const main = document.getElementById('main');
+const errBox = document.getElementById('err');
+// 当前工作区：今日页是独立单页，不经过主界面 app.js / api-bridge，
+// 需自己解析（已存 id 优先、否则首个未删除，与 app.js gbfix 1(a)
+// 同规则）并回写 localStorage；否则多工作区用户的 invoke 不带
+// workspaceId，后端 400，页面永远卡「加载中...」。
+let currentWsId = '';
+
+async function resolveWorkspace() {
+  try {
+    const r = await fetch('/api/workspaces');
+    if (!r.ok) return;
+    const list = (await r.json())?.workspaces || [];
+    let wsId = '';
+    try { wsId = localStorage.getItem('mwWorkspaceId') || ''; } catch {}
+    const ws = list.find(w => w.id === wsId && !w.deletedAt)
+      || list.find(w => !w.deletedAt);
+    if (ws) {
+      currentWsId = ws.id;
+      try { localStorage.setItem('mwWorkspaceId', ws.id); } catch {}
+    }
+  } catch {}
+}
+
+async function invoke(cmd, args = {}) {
+  const res = await fetch('/api/invoke', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cmd, args, ...(currentWsId ? { workspaceId: currentWsId } : {}) }),
+  });
+  if (res.status === 401) { location.href = '/login'; throw new Error('unauthorized'); }
+  if (res.status === 428) { location.href = '/setup'; throw new Error('setup required'); }
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
+  return data;
+}
+
+// 后端工作区类错误原文不透传（与甘特图 gbfix 1(c) 同口径）：
+// 页面只给中文提示 + 去工作区页切换的入口，原文只进 console。
+function friendlyTodayError(msg) {
+  const m = String(msg || '');
+  if (/workspaceId is required/i.test(m)) return { text: '未指定当前工作区，请先到工作区页切换到要查看的工作区。', link: true, linkText: '去切换工作区' };
+  if (/User belongs to no workspaces/i.test(m)) return { text: '你尚未加入任何工作区，请先创建或加入一个工作区。', link: true, linkText: '去创建或加入工作区' };
+  if (/Workspace is in the trash/i.test(m)) return { text: '当前工作区已在回收站中，请切换到其他工作区。', link: true, linkText: '去切换工作区' };
+  if (/Workspace is archived/i.test(m)) return { text: '当前工作区已归档，当前为只读，请切换到其他工作区。', link: true, linkText: '去切换工作区' };
+  if (/Not a member of requested workspace/i.test(m)) return { text: '你不是该工作区的成员，请切换到其他工作区。', link: true, linkText: '去切换工作区' };
+  return null;
+}
+
+function showError(e) {
+  console.error('[Today] 错误:', e);
+  const f = friendlyTodayError(e?.message || e);
+  errBox.textContent = '';
+  if (f) {
+    errBox.appendChild(document.createTextNode(f.text + ' '));
+    if (f.link) {
+      const a = document.createElement('a');
+      a.href = '/workspaces.html';
+      a.textContent = f.linkText || '去切换工作区';
+      errBox.appendChild(a);
+    }
+    // 工作区类错误：主区也不应继续停在「加载中...」，一并换成中文提示。
+    main.innerHTML = '';
+    const div = document.createElement('div');
+    div.className = 'empty';
+    div.textContent = f.text + ' ';
+    if (f.link) {
+      const a2 = document.createElement('a');
+      a2.href = '/workspaces.html';
+      a2.textContent = f.linkText || '去切换工作区';
+      div.appendChild(a2);
+    }
+    main.appendChild(div);
+  } else {
+    errBox.textContent = String(e?.message || e);
+  }
+}
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function refresh() {
+  // Grok 复审发现 2：启动时 /api/workspaces 若偶发失败，currentWsId
+  // 会一直为空、60 秒轮询也只会重复报工作区错误；每次 currentWsId
+  // 为空都先重解析，恢复后下一轮即自愈（解析成功后不再重复请求）。
+  if (!currentWsId) await resolveWorkspace();
+  errBox.textContent = '';
+  try {
+    const p = await invoke('reminder_get_payload');
+    const counts = p.counts || {};
+    document.getElementById('c-overdue').textContent = counts.overdue ?? 0;
+    document.getElementById('c-today').textContent = counts.today ?? 0;
+    document.getElementById('c-tomorrow').textContent = counts.tomorrow ?? 0;
+    document.getElementById('c-all').textContent = counts.all ?? 0;
+    document.getElementById('dateline').textContent = p.todayStr ? (p.todayStr + ' · 今天') : '';
+    const sections = (p.sections || []).filter(s => (s.rows || []).length > 0);
+    if (!sections.length) {
+      main.innerHTML = '<div class="empty">' + esc(p.emptyMessage || '今天没有到期任务') + '</div>';
+      return;
+    }
+    const order = { overdue: 0, today: 1, tomorrow: 2 };
+    sections.sort((a, b) => (order[a.key] ?? 9) - (order[b.key] ?? 9));
+    main.innerHTML = sections.map(s => {
+      const rows = s.rows.map(r => {
+        const id = r.id || '';
+        const due = r.deadline ? '<span class="due">' + esc(r.deadline) + '</span>' : '';
+        const btn = id ? '<button class="done" data-id="' + esc(id) + '" title="完成">✓</button>' : '';
+        return '<div class="row' + (s.key === 'overdue' ? ' overdue' : '') + '"><div class="txt">' + esc(r.content || r.title || '') + '</div>' + due + btn + '</div>';
+      }).join('');
+      return '<section><h2>' + esc(s.title || s.key) + '</h2><div class="card">' + rows + '</div></section>';
+    }).join('');
+    main.querySelectorAll('.done').forEach(b => b.addEventListener('click', async () => {
+      if (!confirm('完成这个任务？')) return;
+      try { await invoke('tasks_complete', { id: b.dataset.id }); refresh(); }
+      catch (e) { showError(e); }
+    }));
+  } catch (e) {
+    showError(e);
+  }
+}
+
+async function addTask() {
+  const input = document.getElementById('quick');
+  const content = input.value.trim();
+  if (!content) return;
+  try {
+    await invoke('tasks_create', { task: { content } });
+    input.value = '';
+    refresh();
+  } catch (e) { showError(e); }
+}
+document.getElementById('addBtn').addEventListener('click', addTask);
+document.getElementById('quick').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) addTask(); });
+
+resolveWorkspace().then(refresh);
+setInterval(refresh, 60000);
+</script>
+</body>
+</html>

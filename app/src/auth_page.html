@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Module Web · 登录</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+         background: #f4f5fb; color: #1f2430; display: flex; align-items: center; justify-content: center; min-height: 100vh; }
+  .card { background: #fff; border-radius: 16px; box-shadow: 0 12px 40px rgba(31,36,48,.12);
+          padding: 36px 32px; width: min(92vw, 360px); }
+  .logo { font-size: 22px; font-weight: 700; letter-spacing: .2px; }
+  .sub { color: #6b7280; font-size: 13px; margin: 6px 0 22px; }
+  label { display: block; font-size: 13px; color: #4b5563; margin: 14px 0 6px; }
+  input { width: 100%; padding: 11px 12px; border: 1px solid #d7dae3; border-radius: 10px; font-size: 15px; outline: none; }
+  input:focus { border-color: #6366f1; box-shadow: 0 0 0 3px rgba(99,102,241,.15); }
+  button { width: 100%; margin-top: 22px; padding: 12px; border: 0; border-radius: 10px;
+           background: #6366f1; color: #fff; font-size: 15px; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .55; cursor: default; }
+  .btn-spinner { display: inline-block; width: 14px; height: 14px; margin-right: 8px;
+    border: 2px solid rgba(255,255,255,.35); border-top-color: #fff; border-radius: 50%;
+    vertical-align: -2px; animation: auth-spin .7s linear infinite; }
+  @keyframes auth-spin { to { transform: rotate(360deg); } }
+  .err { color: #dc2626; font-size: 13px; min-height: 18px; margin-top: 12px; }
+  .hint { color: #9ca3af; font-size: 12px; margin-top: 14px; line-height: 1.5; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="logo">Module Web</div>
+    <div class="sub" id="subtitle">登录你的任务空间</div>
+    <form id="form">
+      <label for="username">账号</label>
+      <input id="username" autocomplete="username" required>
+      <label for="password">密码</label>
+      <input id="password" type="password" autocomplete="current-password" required>
+      <div id="setupCodeRow" style="display:none">
+        <label for="setupCode">初始化码</label>
+        <input id="setupCode" autocomplete="off">
+      </div>
+      <button id="submit" type="submit">登录</button>
+      <div class="err" id="err"></div>
+      <div class="hint" id="hint"></div>
+      <div class="hint" id="toggleRow" style="text-align:center;margin-top:16px;">
+        <a href="#" id="toggleMode" style="color:#6366f1;text-decoration:none;">没有账号？注册</a>
+      </div>
+    </form>
+  </div>
+<script>
+  const isSetup = location.pathname === '/setup';
+  const inviteToken = new URLSearchParams(location.search).get('invite') || '';
+  const isInvite = !isSetup && inviteToken.length > 0;
+  let isRegister = false;
+
+  const errEl = document.getElementById('err');
+  const subtitleEl = document.getElementById('subtitle');
+  const submitEl = document.getElementById('submit');
+  const passwordEl = document.getElementById('password');
+  const hintEl = document.getElementById('hint');
+  const toggleRow = document.getElementById('toggleRow');
+  const toggleMode = document.getElementById('toggleMode');
+
+  function applyAuthMode() {
+    errEl.textContent = '';
+    if (isSetup) {
+      document.title = 'Module Web · 创建账号';
+      subtitleEl.textContent = '首次使用，先创建你的账号';
+      submitEl.textContent = '创建账号并进入';
+      passwordEl.autocomplete = 'new-password';
+      hintEl.textContent = '密码至少 8 位。这是唯一的账号，请记牢；服务器上只保存密码的哈希，丢了无法找回，只能重置数据目录里的 auth.json。 初始化码在服务器启动日志里（journalctl 里搜 SETUP CODE）。';
+      document.getElementById('setupCodeRow').style.display = 'block';
+      toggleRow.style.display = 'none';
+      return;
+    }
+    if (isInvite) {
+      document.title = 'Module Web · 邀请注册';
+      subtitleEl.textContent = '通过邀请注册并加入工作区';
+      submitEl.textContent = '注册并进入';
+      passwordEl.autocomplete = 'new-password';
+      toggleRow.style.display = 'none';
+      return;
+    }
+    toggleRow.style.display = 'block';
+    if (isRegister) {
+      document.title = 'Module Web · 注册';
+      subtitleEl.textContent = '注册新账号';
+      submitEl.textContent = '注册并进入';
+      passwordEl.autocomplete = 'new-password';
+      toggleMode.textContent = '已有账号？登录';
+    } else {
+      document.title = 'Module Web · 登录';
+      subtitleEl.textContent = '登录你的任务空间';
+      submitEl.textContent = '登录';
+      passwordEl.autocomplete = 'current-password';
+      toggleMode.textContent = '没有账号？注册';
+    }
+  }
+
+  applyAuthMode();
+
+  toggleMode.addEventListener('click', (e) => {
+    e.preventDefault();
+    if (isSetup || isInvite) return;
+    isRegister = !isRegister;
+    applyAuthMode();
+  });
+
+  fetch('/api/auth_status').then(r => r.json()).then(s => {
+    if (!s.setup && !isSetup) location.href = '/setup';
+    if (s.setup && isSetup) location.href = '/login';
+    if (s.authed && !isInvite) location.href = '/';
+  }).catch(() => {});
+
+  document.getElementById('form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = submitEl;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span>' + (isSetup ? '创建中…' : ((isInvite || isRegister) ? '注册中…' : '登录中…'));
+    errEl.textContent = '';
+    const body = {
+      username: document.getElementById('username').value.trim(),
+      password: passwordEl.value,
+    };
+    let endpoint = '/api/login';
+    if (isSetup) {
+      endpoint = '/api/setup';
+      body.setupCode = document.getElementById('setupCode').value.trim();
+    } else if (isInvite) {
+      endpoint = '/api/register_invite';
+      body.token = inviteToken;
+    } else if (isRegister) {
+      endpoint = '/api/register';
+    }
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) {
+        if (isInvite && data.workspaceId) {
+          try { localStorage.setItem('mwWorkspaceId', data.workspaceId); } catch {}
+        }
+        location.href = '/';
+        return;
+      }
+      applyAuthMode();
+      errEl.textContent = data.error || ('失败（HTTP ' + res.status + '）');
+    } catch (err) {
+      applyAuthMode();
+      errEl.textContent = '网络错误：' + err;
+    }
+    btn.disabled = false;
+  });
+</script>
+</body>
+</html>

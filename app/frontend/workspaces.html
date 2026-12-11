@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>工作区 · Module Web</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:24px;max-width:760px}
+.card{border:1px solid #ccc;border-radius:8px;padding:12px;margin:8px 0}
+button{margin-left:8px}
+.desc{color:#555;font-size:14px}
+.tag{font-size:12px;color:#888}
+select,input[type=text]{padding:4px}
+</style>
+</head>
+<body>
+<h1>工作区</h1>
+<div id="pageErr" style="color:#dc2626;min-height:1.2em;"></div>
+<p class="desc">当前工作区决定主界面显示的数据。在下方切换，或新建工作区。类型在创建时选定，之后不可更改。</p>
+<div id="list"></div>
+<h2>回收站</h2>
+<div id="trash"></div>
+<h2>新建工作区</h2>
+<div class="card">
+<label><input type="radio" name="mode" value="project"> 大项目（Project）</label>
+<p class="desc">一个大项目一个工作区：有 PM、管理员、成员层级，成员只能建四、五级任务，完成需 PM/管理员确认交付。适合正式项目协作。派发模式也在项目工作区中使用（派发视图）。</p>
+<label><input type="radio" name="mode" value="squad"> 扁平小队（Squad）</label>
+<p class="desc">无层级、平等协作：所有人可建任意层级任务，单步完成。适合小团队日常协同。</p>
+<p class="desc">个人区（Personal）：注册时自动创建、仅自己可见，不可删除，不用在此新建。每人最多加入 30 个工作区。</p>
+<input id="wsname" placeholder="工作区名称" style="width:60%">
+<button id="create">创建</button>
+<span id="msg"></span>
+</div>
+<h2>加入工作区</h2>
+<div class="card">
+<input id="invite" placeholder="粘贴邀请码" style="width:60%">
+<button id="accept">接受邀请</button>
+</div>
+<script>
+async function api(path, opts){
+  const r = await fetch(path, Object.assign({headers:{'Content-Type':'application/json'}}, opts));
+  const d = await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(d.error || ('HTTP '+r.status));
+  return d;
+}
+function esc(t){ return String(t ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+// grokbot 1209c：工作区页原先 alert(e.message) 直接透传后端英文；
+// 改为页内 inline 报错 + 小映射（与主界面 friendlyGateError 同口径）。
+// 未知错误仍原文透传以便定位。
+function friendlyWsError(msg){
+  const m = String(msg || '');
+  if (/confirmName must match/i.test(m)) return '输入的名称与工作区名称不一致';
+  if (/Invalid invite token/i.test(m)) return '邀请码无效';
+  if (/Invite token expired/i.test(m)) return '邀请码已过期';
+  if (/already a member/i.test(m)) return '你已是该工作区的成员';
+  if (/not a member/i.test(m)) return '你不是该工作区的成员';
+  if (/Workspace is archived/i.test(m)) return '工作区已归档，当前为只读';
+  if (/Workspace is in the trash/i.test(m)) return '工作区已在回收站中';
+  if (/workspace not found/i.test(m)) return '工作区不存在';
+  if (/insufficient permissions/i.test(m)) return '当前角色没有此操作权限';
+  if (/Personal workspace does not support invites/i.test(m)) return '个人区不支持邀请';
+  if (/failed to save invite acceptance/i.test(m)) return '接受邀请保存失败，请重试';
+  return m;
+}
+function showPageErr(e){
+  const el = document.getElementById('pageErr');
+  if (el) el.textContent = friendlyWsError(e?.message || e);
+  else alert(friendlyWsError(e?.message || e));
+}
+function download(name, content, isB64){
+  const blob = isB64
+    ? new Blob([Uint8Array.from(atob(content), c => c.charCodeAt(0))], {type:'application/octet-stream'})
+    : new Blob([content], {type:'application/json'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+let WS = [];
+async function load(){
+  const d = await api('/api/workspaces');
+  WS = d.workspaces;
+  const cur = localStorage.getItem('mwWorkspaceId') || '';
+  const active = WS.filter(w => !w.deletedAt);
+  const trash = WS.filter(w => w.deletedAt);
+  document.getElementById('list').innerHTML = active.map(w => {
+    const canManage = (w.role === 'pm' || w.role === 'owner') && w.mode !== 'personal';
+    const canInvite = w.mode !== 'personal' && ['pm','owner','admin'].includes(w.role);
+    const invite = !canInvite ? '' : (w.archivedAt
+      ? '<div style="margin-top:8px;" class="desc">已归档：邀请已禁用，取消归档后恢复。</div>'
+      : '<div style="margin-top:8px;" class="desc">' +
+      '邀请新成员：<select data-invrole="'+w.id+'">' +
+      '<option value="member">成员</option>' +
+      ((w.mode === 'project' && (w.role === 'pm' || w.role === 'owner')) ? '<option value="admin">管理员</option>' : '') +
+      '</select>' +
+      ' <button data-act="invite" data-id="'+w.id+'">生成邀请</button>' +
+      '<span data-invout="'+w.id+'"></span></div>');
+    const delbox = canManage ? '<div data-delbox="'+w.id+'" style="display:none;margin-top:8px;" class="desc">' +
+      '删除后进入回收站可恢复。请输入工作区名称「'+esc(w.name)+'」确认：' +
+      '<input type="text" data-delname="'+w.id+'" style="width:40%">' +
+      ' <button data-act="delconfirm" data-id="'+w.id+'">确认删除</button>' +
+      ' <button data-act="delcancel" data-id="'+w.id+'">取消</button></div>' : '';
+    const dis = w.archivedAt ? ' disabled' : '';
+    const settings = w.mode === 'project' ? '<div style="margin-top:8px;" class="desc">' +
+      '<label><input type="checkbox" data-set="memberCreate" data-id="'+w.id+'"'+(w.allowMemberCreateUnderNonAssigned?' checked':'')+dis+'> 成员可在未被 @ 的任务下建子任务</label><br>' +
+      '自动复盘周期：<select data-set="reviewPeriod" data-id="'+w.id+'"'+dis+'>' +
+      '<option value=""'+(!w.reviewPeriod?' selected':'')+'>不自动</option>' +
+      '<option value="week"'+(w.reviewPeriod==='week'?' selected':'')+'>每周</option>' +
+      '<option value="month"'+(w.reviewPeriod==='month'?' selected':'')+'>每月</option>' +
+      '<option value="quarter"'+(w.reviewPeriod==='quarter'?' selected':'')+'>每季度</option></select>' +
+      (w.archivedAt ? '<br><span class="tag">已归档：设置变更已禁用，取消归档后恢复。</span>' : '') + '</div>' : '';
+    return '<div class="card"><b>'+esc(w.name)+'</b>（'+w.mode+' · 我的角色 '+w.role+' · '+w.memberCount+' 人）' +
+      (w.archivedAt ? ' <span class="tag">已归档（只读）</span>' : '') +
+      (cur===w.id ? ' 当前' : ' <button data-act="switch" data-id="'+w.id+'">切换</button>') +
+      ' <button data-act="export" data-id="'+w.id+'">导出JSON</button>' +
+      ' <button data-act="exportx" data-id="'+w.id+'">导出Excel</button>' +
+      (canManage ? (w.archivedAt
+        ? ' <button data-act="unarchive" data-id="'+w.id+'">取消归档</button>'
+        : ' <button data-act="archive" data-id="'+w.id+'">归档</button>') +
+        ' <button data-act="del" data-id="'+w.id+'">删除</button>' : '') +
+      invite + delbox +
+      settings + '</div>';
+  }).join('');
+  document.getElementById('trash').innerHTML = trash.length === 0
+    ? '<p class="desc">回收站为空</p>'
+    : trash.map(w => '<div class="card"><b>'+esc(w.name)+'</b>（'+w.mode+'） <button data-act="restore" data-id="'+w.id+'">恢复</button></div>').join('');
+  document.querySelectorAll('button[data-act]').forEach(b => b.onclick = () => act(b.dataset.act, b.dataset.id));
+  document.querySelectorAll('[data-set]').forEach(el => el.onchange = () => saveSetting(el));
+}
+async function act(actName, id){
+  const w = WS.find(x => x.id === id);
+  try{
+    if(actName === 'switch'){ localStorage.setItem('mwWorkspaceId', id); load(); return; }
+    if(actName === 'export' || actName === 'exportx'){
+      const d = await api('/api/workspaces/export?workspaceId='+encodeURIComponent(id)+'&format='+(actName === 'export' ? 'json' : 'xlsx'));
+      if(d.format === 'xlsx') download(d.filename, d.base64, true);
+      else download(d.filename, d.content, false);
+      return;
+    }
+    if(actName === 'invite'){
+      const role = document.querySelector('[data-invrole="'+id+'"]').value;
+      const d = await api('/api/workspaces/invite', {method:'POST', body: JSON.stringify({workspaceId: id, role})});
+      const link = location.origin + '/login?invite=' + encodeURIComponent(d.inviteToken);
+      document.querySelector('[data-invout="'+id+'"]').innerHTML =
+        '<br>邀请码：<code>'+d.inviteToken+'</code> <button type="button" data-copy="'+d.inviteToken+'">复制邀请码</button>' +
+        '<br>邀请链接：<code>'+link+'</code> <button type="button" data-copy="'+link+'">复制链接</button>' +
+        '<br><span class="tag">7 天内有效、单次使用；对方可用邀请码在上方「加入工作区」接受，或打开链接注册后直接加入。</span>';
+      document.querySelectorAll('[data-copy]').forEach(b => b.onclick = () => {
+        navigator.clipboard?.writeText(b.dataset.copy);
+        b.textContent = '已复制';
+      });
+      return;
+    }
+    if(actName === 'del'){
+      document.querySelector('[data-delbox="'+id+'"]').style.display = 'block';
+      document.querySelector('[data-delname="'+id+'"]').focus();
+      return;
+    }
+    if(actName === 'delcancel'){
+      document.querySelector('[data-delbox="'+id+'"]').style.display = 'none';
+      return;
+    }
+    if(actName === 'delconfirm'){
+      const name = document.querySelector('[data-delname="'+id+'"]').value;
+      await api('/api/workspaces/delete', {method:'POST', body: JSON.stringify({workspaceId: id, confirmName: name})});
+    } else if(actName === 'archive'){
+      if(!window.confirm('归档后工作区只读，确定归档？')) return;
+      await api('/api/workspaces/archive', {method:'POST', body: JSON.stringify({workspaceId: id})});
+    } else if(actName === 'unarchive'){
+      await api('/api/workspaces/unarchive', {method:'POST', body: JSON.stringify({workspaceId: id})});
+    } else if(actName === 'restore'){
+      await api('/api/workspaces/restore', {method:'POST', body: JSON.stringify({workspaceId: id})});
+    }
+    load();
+  }catch(e){ showPageErr(e); }
+}
+async function saveSetting(el){
+  const body = {workspaceId: el.dataset.id};
+  if(el.dataset.set === 'memberCreate') body.allowMemberCreateUnderNonAssigned = el.checked;
+  if(el.dataset.set === 'reviewPeriod') body.reviewPeriod = el.value || null;
+  try{ await api('/api/workspaces/settings', {method:'POST', body: JSON.stringify(body)}); }
+  catch(e){ showPageErr(e); load(); }
+}
+document.getElementById('create').onclick = async () => {
+  const mode = document.querySelector('input[name=mode]:checked');
+  const name = document.getElementById('wsname').value.trim();
+  const msg = document.getElementById('msg');
+  if(!mode){ msg.textContent = '请先选择类型'; return; }
+  if(!name){ msg.textContent = '请填写名称'; return; }
+  try{
+    const d = await api('/api/workspaces', {method:'POST', body: JSON.stringify({name, mode: mode.value})});
+    localStorage.setItem('mwWorkspaceId', d.id);
+    msg.textContent = '已创建并切换';
+    load();
+  }catch(e){ msg.textContent = friendlyWsError(e.message); }
+};
+document.getElementById('accept').onclick = async () => {
+  const token = document.getElementById('invite').value.trim();
+  try{
+    const d = await api('/api/workspaces/accept_invite', {method:'POST', body: JSON.stringify({token})});
+    localStorage.setItem('mwWorkspaceId', d.workspaceId);
+    load();
+  }catch(e){ showPageErr(e); }
+};
+load().catch(e => { if(String(e.message).includes('401')||String(e.message)==='unauthorized') location.href='/login'; });
+</script>
+</body>
+</html>
