@@ -3794,7 +3794,14 @@ async fn handle_workspaces_export(
     };
     {
         let meta = st.meta.lock();
-        if membership_role(&meta, &ws_id, &user.user_id).is_none()
+        // Grok review: the re-check must cover the Project export
+        // role gate too — a member demoted (or a workspace switched
+        // to Project) mid-export must not receive the full dump.
+        let role = membership_role(&meta, &ws_id, &user.user_id);
+        let mode = meta.data.workspaces.get(&ws_id).map(|w| w.mode);
+        if role.is_none()
+            || (mode == Some(WorkspaceMode::Project)
+                && !matches!(role, Some(Role::Pm) | Some(Role::Admin) | Some(Role::Owner)))
             || meta
                 .data
                 .workspaces
