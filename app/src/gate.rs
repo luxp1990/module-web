@@ -75,6 +75,7 @@ pub enum Capability {
     DissolveWorkspace,
     ChangePmSettings,
     DataImport,
+    DataExport,
     BackupRestore,
     SecretsWrite,
     Undo,
@@ -249,16 +250,18 @@ pub fn is_mcp_destructive(cmd: &str) -> bool {
 
 fn command_capability(cmd: &str) -> Option<Capability> {
     Some(match cmd {
-        // Task reads & exports & desktop view queries
+        // Task reads & desktop view queries. Whole-workspace exports
+        // (data_export snapshot, gantt csv/xlsx) are NOT plain reads:
+        // they dump every task, so they carry DataExport — in Project
+        // mode only Pm/Admin/Owner hold it, matching the REST
+        // /api/workspaces/export gate (ag1212). Squad members and the
+        // Personal owner keep export.
         "tasks_get_all"
         | "tasks_get_active"
         | "tasks_get_completed"
         | "near"
         | "overdue"
         | "gantt_data"
-        | "gantt_export_csv"
-        | "gantt_export_excel"
-        | "data_export"
         | "reminder_get_payload"
         | "reminder_focus_task"
         | "reminder_open_panel"
@@ -356,8 +359,9 @@ fn command_capability(cmd: &str) -> Option<Capability> {
         "workspace_dissolve" => Capability::DissolveWorkspace,
         "workspace_pm_settings" => Capability::ChangePmSettings,
 
-        // Data import / backup restore
+        // Data import / export / backup restore
         "data_import" => Capability::DataImport,
+        "data_export" | "gantt_export_csv" | "gantt_export_excel" => Capability::DataExport,
         "backups_restore" => Capability::BackupRestore,
 
         // Undo

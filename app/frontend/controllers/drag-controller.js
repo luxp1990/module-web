@@ -102,6 +102,7 @@
     if (/Workspace is archived/i.test(msg)) return '工作区已归档，当前为只读';
     if (/Workspace is in the trash/i.test(msg)) return '工作区已在回收站中';
     if (/Workspace not found/i.test(msg)) return '工作区不存在';
+    if (/lacks capability DataExport/i.test(msg)) return '项目成员不能导出整个工作区数据，请联系项目经理或管理员';
     if (/lacks capability/i.test(msg)) return '当前角色没有此操作权限';
     return msg;
   }

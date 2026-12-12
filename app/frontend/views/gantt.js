@@ -911,7 +911,7 @@
       }
     } catch (err) {
       const I18n = window.ModuleApp?.I18n;
-      window.ModuleApp.Toast.show('❌ ' + (I18n?.t('gantt.exportFailed', { error: err.message }) || ('导出失败: ' + err.message)), 'error');
+      window.ModuleApp.Toast.show('❌ ' + (I18n?.t('gantt.exportFailed', { error: (window.ModuleApp.friendlyGateError ? window.ModuleApp.friendlyGateError(err) : err.message) }) || ('导出失败: ' + (window.ModuleApp.friendlyGateError ? window.ModuleApp.friendlyGateError(err) : err.message))), 'error');
     }
   }
 
@@ -925,7 +925,7 @@
       else if (result.error) window.ModuleApp.Toast.show('❌ ' + result.error, 'error');
       else window.ModuleApp.Toast.show('❌ ' + _L('导出失败', 'Export failed'), 'error');
     } catch (err) {
-      window.ModuleApp.Toast.show('❌ ' + (I18n?.t('gantt.exportFailed', { error: err.message }) || ('导出失败: ' + err.message)), 'error');
+      window.ModuleApp.Toast.show('❌ ' + (I18n?.t('gantt.exportFailed', { error: (window.ModuleApp.friendlyGateError ? window.ModuleApp.friendlyGateError(err) : err.message) }) || ('导出失败: ' + (window.ModuleApp.friendlyGateError ? window.ModuleApp.friendlyGateError(err) : err.message))), 'error');
     }
   }
 
@@ -983,7 +983,7 @@
       URL.revokeObjectURL(url);
       window.ModuleApp.Toast.show(_L('✅ CSV 已下载', '✅ CSV downloaded'), 'success');
     } catch (err) {
-      window.ModuleApp.Toast.show('❌ ' + (I18n?.t('gantt.exportFailed', { error: err.message }) || ('CSV 导出失败: ' + err.message)), 'error');
+      window.ModuleApp.Toast.show('❌ ' + (I18n?.t('gantt.exportFailed', { error: (window.ModuleApp.friendlyGateError ? window.ModuleApp.friendlyGateError(err) : err.message) }) || ('CSV 导出失败: ' + (window.ModuleApp.friendlyGateError ? window.ModuleApp.friendlyGateError(err) : err.message))), 'error');
     }
   }
 

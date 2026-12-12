@@ -58,6 +58,7 @@ function friendlyWsError(msg){
   if (/Workspace is in the trash/i.test(m)) return '工作区已在回收站中';
   if (/workspace not found/i.test(m)) return '工作区不存在';
   if (/insufficient permissions/i.test(m)) return '当前角色没有此操作权限';
+  if (/Only PM\/admin may export/i.test(m)) return '项目成员不能导出整个工作区数据，请联系项目经理或管理员';
   if (/Personal workspace does not support invites/i.test(m)) return '个人区不支持邀请';
   if (/failed to save invite acceptance/i.test(m)) return '接受邀请保存失败，请重试';
   return m;

@@ -556,8 +556,14 @@ function bindEarlyDataUI() {
   });
 
   document.getElementById('exportJsonBtn')?.addEventListener('click', async () => {
-    const result = await _api.data.export();
-    if (result.ok) window.ModuleApp.Toast.show(tr('modal.backupExportSuccess', `已成功导出 ${result.tasks} 个项目`), 'success');
+    try {
+      const result = await _api.data.export();
+      if (result.ok) window.ModuleApp.Toast.show(tr('modal.backupExportSuccess', `已成功导出 ${result.tasks} 个项目`), 'success');
+      else window.ModuleApp.Toast.show(tr('toast.loadFailed', '导出失败: {error}', { error: result.error || '' }), 'error');
+    } catch (err) {
+      const friendly = window.ModuleApp.friendlyGateError ? window.ModuleApp.friendlyGateError(err) : (err?.message || err);
+      window.ModuleApp.Toast.show(tr('toast.loadFailed', '导出失败: {error}', { error: friendly }), 'error');
+    }
   });
 
   document.getElementById('importJsonBtn')?.addEventListener('click', async () => {
