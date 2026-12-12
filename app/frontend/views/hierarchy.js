@@ -472,7 +472,10 @@
     const isExpanded = forceExpand || !isCollapsed;
 
     let html = window.ModuleApp.TaskItem.render(task, level, hasChildren, hasChildren && isExpanded, searchQuery);
-    if (hasChildren && isExpanded) {
+    // Grok debug #5-2 纵深防御：后端 validate_tasks 已拒环/孤儿，
+    // 正常数据到不了这里；但数据文件被手改成环时无守卫递归会
+    // 栈溢出拖死整棵树。深度封顶 64（合法上限 19）后只画本行。
+    if (hasChildren && isExpanded && level < 64) {
       // 父子连线竖线 x 与 task-item.js 的 treeLineX 保持一致（父行手柄中心附近）。
       // 父级 level≥4 时子行缩进已封顶、几何离格，不画竖线（no-tree-line）。
       const H = window.ModuleApp.TaskItem.helpers;
@@ -489,8 +492,9 @@
   function _taskMatchesSearch(task, query) {
     if (!query) return true;
     if (!task) return false;
-    if ((task.content || '').toLowerCase().includes(query)) return true;
-    if ((task.notes || '').toLowerCase().includes(query)) return true;
+    const q = String(query).toLowerCase();
+    if ((task.content || '').toLowerCase().includes(q)) return true;
+    if ((task.notes || '').toLowerCase().includes(q)) return true;
     return false;
   }
 

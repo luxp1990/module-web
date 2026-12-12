@@ -65,7 +65,12 @@
       // 只 bump 令牌、不碰 _container（与 ReportsView.cancelRender 同模式）。
       cancelRender() { this._renderVersion++; },
       render(state) {
+        // Grok debug #4-1: 外层 catch 必须认代际。旧渲染 A 离开后
+        // 又重入同视图时，视图名判断挡不住 A 的迟到 reject 写进
+        // B 的占位符（甚至盖掉 B 的错误页留下过期错误）。
+        const seq = (this._renderSeq = (this._renderSeq || 0) + 1);
         return renderFn(this, state).catch((e) => {
+          if (seq !== this._renderSeq) return;
           // grokbot 1209 复审补漏：renderFn 的预期失败都已各自写屏，
           // 这里只兜未预料的异常——且仅当容器还停在 switchView 放的
           // 加载占位（或为空）时才写错误落点，绝不覆盖已渲染内容。
@@ -140,7 +145,11 @@
           if (isArchived) {
             actions = '';
           } else if (d.status === 'inbox') actions = `<button class="btn btn-primary" data-daction="accept" data-id="${escapeHtml(d.id)}">领取</button><button class="btn btn-ghost" data-daction="reject" data-id="${escapeHtml(d.id)}">拒收</button>`;
-          else if (d.status === 'accepted' || d.status === 'returned') actions = `<button class="btn btn-primary" data-daction="deliver" data-id="${escapeHtml(d.id)}">交付</button><button class="btn btn-ghost" data-daction="reschedule" data-id="${escapeHtml(d.id)}">申请改期</button>`;
+          else if (d.status === 'accepted') actions = `<button class="btn btn-primary" data-daction="deliver" data-id="${escapeHtml(d.id)}">交付</button><button class="btn btn-ghost" data-daction="reschedule" data-id="${escapeHtml(d.id)}">申请改期</button>`;
+          // returned 必须先重新领取（后端 deliver 只接受 accepted，
+          // probe_final 已钉死该状态机）；旧 UI 给「交付」是死路，
+          // 点了必报 Cannot deliver...returned 且无领取入口。
+          else if (d.status === 'returned') actions = `<button class="btn btn-primary" data-daction="accept" data-id="${escapeHtml(d.id)}">重新领取</button><button class="btn btn-ghost" data-daction="reschedule" data-id="${escapeHtml(d.id)}">申请改期</button>`;
           return row(d, actions);
         }).join('');
 
@@ -150,7 +159,9 @@
           let actions = '';
           if (!isArchived) {
             if (d.status === 'delivered') actions = `<button class="btn btn-primary" data-daction="confirm" data-id="${escapeHtml(d.id)}">确认</button><button class="btn btn-ghost" data-daction="return" data-id="${escapeHtml(d.id)}">退回</button>`;
-            if (d.reschedule?.status === 'pending') actions += `<button class="btn btn-ghost" data-daction="reschedule-ok" data-id="${escapeHtml(d.id)}">批准改期</button><button class="btn btn-ghost" data-daction="reschedule-no" data-id="${escapeHtml(d.id)}">拒绝改期</button>`;
+            // 改期只能在规划阶段（inbox/accepted/returned）裁定，
+            // 与后端 decide_reschedule 的状态集合一致。
+            if (d.reschedule?.status === 'pending' && ['inbox', 'accepted', 'returned'].includes(d.status)) actions += `<button class="btn btn-ghost" data-daction="reschedule-ok" data-id="${escapeHtml(d.id)}">批准改期</button><button class="btn btn-ghost" data-daction="reschedule-no" data-id="${escapeHtml(d.id)}">拒绝改期</button>`;
           }
           actions += `<button class="btn btn-ghost" data-daction="workview" data-member="${escapeHtml(d.assigneeId)}">看成员工作区</button>`;
           return row(d, actions);

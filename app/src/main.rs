@@ -105,6 +105,22 @@ fn opt_arg<T: serde::de::DeserializeOwned>(
     }
 }
 
+/// A pending reschedule request only makes sense while the dispatch
+/// is still in the planning stage (inbox/accepted/returned — the
+/// states decide_reschedule accepts). Leaving that stage (deliver /
+/// reject / return / confirm) must settle it, otherwise it stays
+/// "pending" forever: decide fails on the new status, a fresh request
+/// is refused as duplicate, and after a return the stale request
+/// could still be approved and rewrite the deadline (2026-12-12
+/// Grok debug #2-1). Auto-reject keeps the record visible.
+fn settle_pending_reschedule(d: &mut crate::model::DispatchEntry) {
+    if let Some(r) = d.reschedule.as_mut() {
+        if r.status == "pending" {
+            r.status = "rejected".to_string();
+        }
+    }
+}
+
 fn dispatch_invoke(
     mut store: OrderedGuard<'_, DataStore>,
     cmd: &str,
@@ -557,6 +573,11 @@ fn dispatch_invoke(
                         ));
                     }
                     d.status = "accepted".to_string();
+                    // Re-accept after a return: the return reason no
+                    // longer describes the dispatch (it used to ride
+                    // along to delivered/confirmed and render as a
+                    // stale 理由). Grok debug #2-2.
+                    d.reject_reason = None;
                     Ok(())
                 })
                 .map_err(store_err)?;
@@ -568,6 +589,9 @@ fn dispatch_invoke(
             if reason.trim().is_empty() {
                 return Err(store_err("Reject reason cannot be empty".to_string()));
             }
+            if reason.trim().chars().count() > 4000 {
+                return Err(store_err("Reject reason exceeds 4000 characters".to_string()));
+            }
             let res = store
                 .update_dispatch(&id, |d| {
                     if d.status != "inbox" {
@@ -577,7 +601,8 @@ fn dispatch_invoke(
                         ));
                     }
                     d.status = "rejected".to_string();
-                    d.reject_reason = Some(reason.clone());
+                    d.reject_reason = Some(reason.trim().to_string());
+                    settle_pending_reschedule(d);
                     Ok(())
                 })
                 .map_err(store_err)?;
@@ -612,6 +637,7 @@ fn dispatch_invoke(
                         ));
                     }
                     d.status = "delivered".to_string();
+                    settle_pending_reschedule(d);
                     Ok(())
                 })
                 .map_err(store_err)?;
@@ -628,6 +654,7 @@ fn dispatch_invoke(
                         ));
                     }
                     d.status = "confirmed".to_string();
+                    settle_pending_reschedule(d);
                     Ok(())
                 })
                 .map_err(store_err)?;
@@ -639,6 +666,9 @@ fn dispatch_invoke(
             if reason.trim().is_empty() {
                 return Err(store_err("Return reason cannot be empty".to_string()));
             }
+            if reason.trim().chars().count() > 4000 {
+                return Err(store_err("Return reason exceeds 4000 characters".to_string()));
+            }
             let res = store
                 .update_dispatch(&id, |d| {
                     if d.status != "delivered" {
@@ -648,7 +678,8 @@ fn dispatch_invoke(
                         ));
                     }
                     d.status = "returned".to_string();
-                    d.reject_reason = Some(reason.clone());
+                    d.reject_reason = Some(reason.trim().to_string());
+                    settle_pending_reschedule(d);
                     Ok(())
                 })
                 .map_err(store_err)?;
@@ -1258,6 +1289,34 @@ async fn handle_invoke(
                 StatusCode::FORBIDDEN,
                 "Workspace is archived (read-only)".to_string(),
             ));
+        }
+        // dispatch_create: the assignee must be a member of this
+        // workspace. create_dispatch only validates title/body/
+        // deadline/priority, so an empty/unknown/non-member
+        // assigneeId used to land an inbox dispatch nobody could
+        // ever accept (gate requires assignee == caller), while
+        // still notifying that user. Grok debug #2-3. Runs after
+        // the archived seal (archived writes stay 403) and before
+        // the store lock (meta lock ordering).
+        if req.cmd == "dispatch_create" {
+            let assignee = args
+                .get("assigneeId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let is_member = !assignee.trim().is_empty() && {
+                let meta = st.meta.lock();
+                meta.data
+                    .memberships
+                    .iter()
+                    .any(|m| m.workspace_id == ws_id && m.user_id == assignee)
+            };
+            if !is_member {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Dispatch assignee is not a member of this workspace".to_string(),
+                ));
+            }
         }
         let ws_store = get_or_load_store(&st, &ws_id)?;
         let mut store = ws_store.lock();
@@ -2438,8 +2497,20 @@ fn post_invoke_hooks(
                             .collect()
                     })
                     .unwrap_or_default();
+                // Only workspace members may be notified: an assignee
+                // id pointing outside the workspace must not leak the
+                // task title + workspaceId into a non-member's inbox.
+                let member_ids: std::collections::HashSet<String> = {
+                    let meta = st.meta.lock();
+                    meta.data
+                        .memberships
+                        .iter()
+                        .filter(|m| m.workspace_id == ws_id)
+                        .map(|m| m.user_id.clone())
+                        .collect()
+                };
                 for a in assignees {
-                    if a != user.user_id {
+                    if a != user.user_id && member_ids.contains(&a) {
                         notify_user(
                             st,
                             &a,
@@ -2456,12 +2527,25 @@ fn post_invoke_hooks(
         }
         "messages_post" => {
             let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            // Only workspace members may be notified: @mentioning a
+            // registered user outside this workspace used to deliver
+            // the message snippet + workspaceId to their inbox.
             let mentioned: Vec<(String, String)> = {
                 let meta = st.meta.lock();
+                let member_ids: std::collections::HashSet<&str> = meta
+                    .data
+                    .memberships
+                    .iter()
+                    .filter(|m| m.workspace_id == ws_id)
+                    .map(|m| m.user_id.as_str())
+                    .collect();
                 meta.data
                     .users
                     .values()
-                    .filter(|u| mentions_user(body, &u.username))
+                    .filter(|u| {
+                        member_ids.contains(u.id.as_str())
+                            && mentions_user(body, &u.username)
+                    })
                     .map(|u| (u.id.clone(), u.username.clone()))
                     .collect()
             };

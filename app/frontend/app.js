@@ -326,7 +326,9 @@ const CoreServices = {
     }
 
     if (view === 'completed') {
-      localStorage.setItem('lastReadCompletedTime', new Date().toISOString());
+      // Grok debug #4-3: 存储被禁/配额满时 setItem 抛错会中断
+      // switchView 后半截（标题/渲染都不跑），必须吞掉。
+      try { localStorage.setItem('lastReadCompletedTime', new Date().toISOString()); } catch {}
       const badge = document.getElementById('completedCount');
       if (badge) badge.textContent = '';
     }
@@ -344,7 +346,11 @@ const CoreServices = {
     const allowed = window.ModuleApp.Constants?.VIEWS
       ? Object.values(window.ModuleApp.Constants.VIEWS) : null;
     if (!allowed || allowed.includes(view)) {
-      _api.config.update({ lastView: view }).catch(() => {});
+      // Grok debug #4-2: 串行化 lastView 写入，快速切视图时
+      // 先发后到的旧值不能盖掉最终视图。
+      this._lastViewChain = (this._lastViewChain || Promise.resolve())
+        .then(() => _api.config.update({ lastView: view }))
+        .catch(() => {});
     }
   },
 

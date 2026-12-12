@@ -21,11 +21,11 @@
     // 多工作区用户的首次调用会 400（workspaceId is required）。桥接层
     // 在此错误上懒解析一次（已存 id 优先、否则首个未删除，与 app.js
     // 同规则）、回写后仅重试一次；其它错误原样抛出，不循环重试。
-    const invokeOnce = async (cmd, args = {}) => {
+    const invokeOnce = async (cmd, args = {}, wsOverride) => {
       const res = await fetch('/api/invoke', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(Object.assign({ cmd, args }, (() => { try { const w = localStorage.getItem('mwWorkspaceId') || window.ModuleApp?.CurrentWorkspace?.id; return w ? { workspaceId: w } : {}; } catch { return {}; } })())),
+        body: JSON.stringify(Object.assign({ cmd, args }, (() => { try { const w = wsOverride || localStorage.getItem('mwWorkspaceId') || window.ModuleApp?.CurrentWorkspace?.id; return w ? { workspaceId: w } : {}; } catch { return wsOverride ? { workspaceId: wsOverride } : {}; } })())),
       });
       if (res.status === 401) {
         location.href = '/login';
@@ -58,22 +58,41 @@
       try {
         return await invokeOnce(cmd, args);
       } catch (e) {
-        if (!String(e?.message || '').includes('workspaceId is required')) throw e;
+        // Grok debug #3-1: 陈旧 mwWorkspaceId（已进回收站/已删除/
+        // 已非成员）同样自愈——单页（reminder/widget/settings）不跑
+        // app.js 启动回写，旧逻辑只认缺 id 错误，坏 id 永久失败。
+        // 这四类错误都发生在后端 resolve_workspace_id 阶段、命令
+        // 未执行，重试一次不会双写。
+        const msg = String(e?.message || '');
+        const recoverable = msg.includes('workspaceId is required')
+          || msg.includes('Workspace is in the trash')
+          || msg.includes('Workspace not found')
+          || msg.includes('Not a member of requested workspace');
+        if (!recoverable) throw e;
         // 只把「解析工作区」这一步的失败折回原始 workspaceId 错误；
         // 解析成功后的第二次 invokeOnce 若失败（校验/归档/500 等），
         // 必须原样抛出——否则用户会被告知「命令没跑过」，而实际
         // 上命令已经跑过、甚至可能已提交。
+        let resolvedId = '';
         try {
+          // Grok debug #3-2: 在途期间另一标签页可能已写入用户
+          // 选定的 id——优先用它，绝不覆盖成列表首个。
+          let stored = '';
+          try { stored = localStorage.getItem('mwWorkspaceId') || ''; } catch {}
           const r = await fetch('/api/workspaces');
           if (!r.ok) throw e;
           const list = (await r.json())?.workspaces || [];
-          const ws = list.find(w => !w.deletedAt);
+          const ws = list.find(w => w.id === stored && !w.deletedAt)
+            || list.find(w => !w.deletedAt);
           if (!ws) throw e;
+          resolvedId = ws.id;
           try { localStorage.setItem('mwWorkspaceId', ws.id); } catch {}
         } catch {
           throw e; // 解析失败时仍报原始的 workspaceId 错误
         }
-        return await invokeOnce(cmd, args);
+        // Grok debug #3-3: setItem 可能抛错被吞，解析结果显式
+        // 传给重试，不只靠 localStorage 中转。
+        return await invokeOnce(cmd, args, resolvedId);
       }
     };
     listen = (eventName, handler) => {

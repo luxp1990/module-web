@@ -74,6 +74,16 @@
     if (/Dispatch title exceeds/i.test(msg)) return '派发标题过长（上限 500 字）';
     if (/Dispatch body exceeds/i.test(msg)) return '派发说明过长（上限 4000 字）';
     if (/Cannot request reschedule while dispatch is/i.test(msg)) return '当前派发状态不允许申请改期';
+    if (/Cannot decide reschedule while dispatch is/i.test(msg)) return '当前派发状态不允许裁定改期';
+    if (/A reschedule request is already pending/i.test(msg)) return '已有一条改期申请待裁定';
+    if (/No reschedule request/i.test(msg)) return '没有待裁定的改期申请';
+    if (/Reschedule request already decided/i.test(msg)) return '改期申请已被裁定';
+    if (/Invalid dispatch priority/i.test(msg)) return '派发优先级无效';
+    if (/Dispatch assignee is not a member/i.test(msg)) return '派发接收人不是本工作区成员';
+    if (/Reject reason exceeds/i.test(msg)) return '拒收理由过长（上限 4000 字）';
+    if (/Return reason exceeds/i.test(msg)) return '退回理由过长（上限 4000 字）';
+    if (/cannot grant elevated roles/i.test(msg)) return '不能通过成员邀请授予更高角色';
+    if (/workspaceId is required/i.test(msg)) return '未指定当前工作区，请先到工作区页切换';
     if (/Message body cannot be empty/i.test(msg)) return '留言内容不能为空';
     if (/Message body exceeds/i.test(msg)) return '留言内容过长（上限 4000 字）';
     if (/Progress body cannot be empty/i.test(msg)) return '进度内容不能为空';
