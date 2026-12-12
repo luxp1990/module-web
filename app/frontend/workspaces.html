@@ -113,12 +113,13 @@ async function load(){
     return '<div class="card"><b>'+esc(w.name)+'</b>（'+w.mode+' · 我的角色 '+w.role+' · '+w.memberCount+' 人）' +
       (w.archivedAt ? ' <span class="tag">已归档（只读）</span>' : '') +
       (cur===w.id ? ' 当前' : ' <button data-act="switch" data-id="'+w.id+'">切换</button>') +
-      ' <button data-act="export" data-id="'+w.id+'">导出JSON</button>' +
-      ' <button data-act="exportx" data-id="'+w.id+'">导出Excel</button>' +
+      ((w.mode !== 'project' || ['pm','admin','owner'].includes(w.role)) ?
+        ' <button data-act="export" data-id="'+w.id+'">导出JSON</button>' +
+        ' <button data-act="exportx" data-id="'+w.id+'">导出Excel</button>' : '') +
       (canManage ? (w.archivedAt
         ? ' <button data-act="unarchive" data-id="'+w.id+'">取消归档</button>'
         : ' <button data-act="archive" data-id="'+w.id+'">归档</button>') +
-        ' <button data-act="del" data-id="'+w.id+'">删除</button>' : '') +
+        (w.archivedAt ? '' : ' <button data-act="del" data-id="'+w.id+'">删除</button>') : '') +
       invite + delbox +
       settings + '</div>';
   }).join('');

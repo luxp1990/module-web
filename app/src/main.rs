@@ -3550,7 +3550,10 @@ async fn handle_workspaces_archive(
         return r;
     }
     if let Some(ws) = meta.data.workspaces.get_mut(&body.workspace_id) {
-        ws.archived_at = Some(chrono::Utc::now().timestamp());
+        // ag1212: re-archiving must not overwrite the original seal time.
+        if ws.archived_at.is_none() {
+            ws.archived_at = Some(chrono::Utc::now().timestamp());
+        }
     }
     if meta.save().is_err() {
         return internal_error();
@@ -3596,6 +3599,15 @@ async fn handle_workspaces_delete(
         Ok(w) => w,
         Err(r) => return r,
     };
+    // ag1212: an archived workspace is sealed read-only; it must be
+    // unarchived before it can be trashed.
+    if ws.archived_at.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Workspace is archived; unarchive it before deleting" })),
+        )
+            .into_response();
+    }
     if body.confirm_name.as_deref() != Some(ws.name.as_str()) {
         return (
             StatusCode::BAD_REQUEST,
@@ -3662,10 +3674,25 @@ async fn handle_workspaces_export(
     let format = param("format").unwrap_or_else(|| "json".to_string());
     {
         let meta = st.meta.lock();
-        if membership_role(&meta, &ws_id, &user.user_id).is_none() {
+        let role = membership_role(&meta, &ws_id, &user.user_id);
+        if role.is_none() {
             return (
                 StatusCode::NOT_FOUND,
                 Json(json!({ "error": "workspace not found" })),
+            )
+                .into_response();
+        }
+        // ag1212: whole-workspace export dumps every task. In a
+        // Project workspace a plain Member only sees a scoped slice,
+        // so export there is Pm/Admin/Owner only. Personal (owner)
+        // and Squad (equal members) keep member export.
+        let mode = meta.data.workspaces.get(&ws_id).map(|w| w.mode);
+        if mode == Some(crate::model::WorkspaceMode::Project)
+            && !matches!(role, Some(Role::Pm) | Some(Role::Admin) | Some(Role::Owner))
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Only PM/admin may export a project workspace" })),
             )
                 .into_response();
         }
@@ -3688,80 +3715,101 @@ async fn handle_workspaces_export(
     let Ok(store_arc) = get_or_load_store(&st, &ws_id) else {
         return internal_error();
     };
-    let mut store = store_arc.lock();
-    let _ = store.refresh_from_disk();
-    if format == "xlsx" {
-        let tasks = store.get_scoped_gantt_data(&[]);
-        let count = tasks.len();
-        let mut suffix_bytes = [0u8; 8];
-        {
-            use rand_core::RngCore;
-            rand_core::OsRng.fill_bytes(&mut suffix_bytes);
-        }
-        let suffix: String = suffix_bytes
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let tmp = std::env::temp_dir().join(format!(
-            "module-web-export-{}-{}.xlsx",
-            std::process::id(),
-            suffix
-        ));
-        // Drop guard (dbg10 #9): the temp file is removed on every
-        // exit path, including export/read failures that used to leak it.
-        struct TempFileGuard(std::path::PathBuf);
-        impl Drop for TempFileGuard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
+    // Build the payload under the store lock, then re-verify
+    // membership/trash state before returning it (ag1212): the check
+    // above and the store read are not atomic, and a member removed
+    // (or a workspace trashed) in between must not receive the export.
+    // The store guard drops before the meta lock (lock order).
+    let payload: Result<Value, Response> = {
+        let mut store = store_arc.lock();
+        let _ = store.refresh_from_disk();
+        if format == "xlsx" {
+            let tasks = store.get_scoped_gantt_data(&[]);
+            let count = tasks.len();
+            let mut suffix_bytes = [0u8; 8];
+            {
+                use rand_core::RngCore;
+                rand_core::OsRng.fill_bytes(&mut suffix_bytes);
             }
-        }
-        let _tmp_guard = TempFileGuard(tmp.clone());
-        if let Err(e) = crate::xlsx_gantt::export_gantt_xlsx(&tmp, &tasks) {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })))
-                .into_response();
-        }
-        let bytes = match std::fs::read(&tmp) {
-            Ok(b) => b,
-            Err(e) => {
-                return (
+            let mut suffix = String::new();
+            for b in suffix_bytes {
+                suffix.push_str(&format!("{b:02x}"));
+            }
+            let tmp = std::env::temp_dir().join(format!(
+                "module-web-export-{}-{}.xlsx",
+                std::process::id(),
+                suffix
+            ));
+            // Drop guard (dbg10 #9): the temp file is removed on every
+            // exit path, including export/read failures that used to leak it.
+            struct TempFileGuard(std::path::PathBuf);
+            impl Drop for TempFileGuard {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+            let _tmp_guard = TempFileGuard(tmp.clone());
+            match crate::xlsx_gantt::export_gantt_xlsx(&tmp, &tasks) {
+                Err(e) => Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": e })),
+                )
+                    .into_response()),
+                Ok(()) => match std::fs::read(&tmp) {
+                    Err(e) => Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": e.to_string() })),
+                    )
+                        .into_response()),
+                    Ok(bytes) => {
+                        use base64::Engine;
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        Ok(json!({
+                            "success": true, "format": "xlsx",
+                            "filename": format!("工作区导出-{}.xlsx", chrono::Local::now().format("%Y%m%d")),
+                            "base64": b64, "count": count,
+                        }))
+                    }
+                },
+            }
+        } else {
+            let snapshot = store.export_snapshot();
+            match serde_json::to_string_pretty(&snapshot) {
+                Ok(content) => Ok(json!({
+                    "success": true, "format": "json",
+                    "filename": format!("工作区导出-{}.json", chrono::Local::now().format("%Y%m%d_%H%M%S")),
+                    "content": content,
+                })),
+                Err(e) => Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(json!({ "error": e.to_string() })),
                 )
-                    .into_response()
+                    .into_response()),
             }
-        };
-        use base64::Engine;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "success": true, "format": "xlsx",
-                "filename": format!("工作区导出-{}.xlsx", chrono::Local::now().format("%Y%m%d")),
-                "base64": b64, "count": count,
-            })),
-        )
-            .into_response();
-    }
-    let snapshot = store.export_snapshot();
-    let content = match serde_json::to_string_pretty(&snapshot) {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response()
         }
     };
-    (
-        StatusCode::OK,
-        Json(json!({
-            "success": true, "format": "json",
-            "filename": format!("工作区导出-{}.json", chrono::Local::now().format("%Y%m%d_%H%M%S")),
-            "content": content,
-        })),
-    )
-        .into_response()
+    let payload = match payload {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    {
+        let meta = st.meta.lock();
+        if membership_role(&meta, &ws_id, &user.user_id).is_none()
+            || meta
+                .data
+                .workspaces
+                .get(&ws_id)
+                .map(|w| w.deleted_at.is_some())
+                .unwrap_or(true)
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Workspace is in the trash or membership was revoked" })),
+            )
+                .into_response();
+        }
+    }
+    (StatusCode::OK, Json(payload)).into_response()
 }
 
 async fn handle_workspaces_settings(

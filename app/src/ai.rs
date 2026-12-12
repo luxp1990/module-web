@@ -1129,15 +1129,25 @@ fn sanitize_tasks(items: Vec<GeneratedTaskItem>) -> Vec<GeneratedTaskItem> {
         .collect()
 }
 
-fn http_client() -> Result<Client, String> {
+/// Validated DNS pin for a hostname base_url (ag1212): the exact
+/// socket addresses check_base_url_host_public approved, forced on
+/// the HTTP client so reqwest cannot re-resolve the name to a
+/// different (private) address between check and connect.
+type DnsPin = Option<(String, Vec<std::net::SocketAddr>)>;
+
+fn http_client(pin: &DnsPin) -> Result<Client, String> {
     // Web-edition adaptation: each AI command is block_on'd on a short-lived
     // current-thread runtime (see main.rs). A process-global client would be
     // bound to the first of those runtimes and fail after that runtime is dropped.
     // Build the client inside the call so it lives and dies with that runtime.
     // Timeouts, redirects, and request shape match the desktop client.
-    Client::builder()
+    let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS));
+    if let Some((host, addrs)) = pin {
+        builder = builder.resolve_to_addrs(host, addrs);
+    }
+    builder
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))
 }
@@ -1219,6 +1229,13 @@ fn ip_is_allowed_ai_destination(ip: std::net::IpAddr) -> bool {
             if v6.is_loopback() {
                 return true; // ::1
             }
+            // ag1212: IPv4-mapped/compatible forms (::ffff:a.b.c.d,
+            // ::a.b.c.d) route to the embedded IPv4 address on
+            // dual-stack hosts — judge them by the IPv4 rules, or
+            // [::ffff:169.254.169.254] sails past every v4 block.
+            if let Some(v4) = v6.to_ipv4() {
+                return ip_is_allowed_ai_destination(std::net::IpAddr::V4(v4));
+            }
             let seg = v6.segments();
             if v6.is_unspecified() {
                 return false; // ::
@@ -1238,7 +1255,7 @@ fn ip_is_allowed_ai_destination(ip: std::net::IpAddr) -> bool {
 }
 
 /// Reject a base_url host that is not a public destination (dbg12 #2).
-fn check_base_url_host_public(host: Option<&str>, port: Option<u16>) -> Result<(), String> {
+fn check_base_url_host_public(host: Option<&str>, port: Option<u16>) -> Result<DnsPin, String> {
     use std::net::ToSocketAddrs;
     let Some(host) = host.filter(|h| !h.is_empty()) else {
         return Err("Base URL must have a host".to_string());
@@ -1247,7 +1264,7 @@ fn check_base_url_host_public(host: Option<&str>, port: Option<u16>) -> Result<(
     let host = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         if ip_is_allowed_ai_destination(ip) {
-            return Ok(());
+            return Ok(None); // literal IP: nothing to pin
         }
         return Err(format!(
             "Base URL host {host} is not a public address (SSRF guard)"
@@ -1257,25 +1274,28 @@ fn check_base_url_host_public(host: Option<&str>, port: Option<u16>) -> Result<(
     // DNS here is deliberate (dbg12 #2): a literal-host check alone
     // can be bypassed by a name that resolves to a private IP.
     let port = port.unwrap_or(443);
-    let addrs: Vec<std::net::IpAddr> = (host, port)
+    let addrs: Vec<std::net::SocketAddr> = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("Base URL host {host} could not be resolved: {e}"))?
-        .map(|sa| sa.ip())
         .collect();
     if addrs.is_empty() {
         return Err(format!("Base URL host {host} could not be resolved"));
     }
-    for ip in addrs {
-        if !ip_is_allowed_ai_destination(ip) {
+    for sa in &addrs {
+        if !ip_is_allowed_ai_destination(sa.ip()) {
             return Err(format!(
                 "Base URL host {host} resolves to a non-public address (SSRF guard)"
             ));
         }
     }
-    Ok(())
+    // Pin the validated addresses (ag1212 DNS-rebinding TOCTOU):
+    // the client must connect to these, not re-resolve the name.
+    Ok(Some((host.to_string(), addrs)))
 }
 
-fn require_api_key_and_base_url<'a>(config: &'a AiConfig) -> Result<(&'a str, String), String> {
+fn require_api_key_and_base_url<'a>(
+    config: &'a AiConfig,
+) -> Result<(&'a str, String, DnsPin), String> {
     let api_key = config.api_key.trim();
     if api_key.is_empty() && !matches!(config.provider, AiProvider::Ollama | AiProvider::Custom) {
         return Err("ERR_API_KEY_MISSING".to_string());
@@ -1306,8 +1326,8 @@ fn require_api_key_and_base_url<'a>(config: &'a AiConfig) -> Result<(&'a str, St
     // destination itself must be public. Literal IPs are judged
     // directly; hostnames are resolved and every resolved address
     // must be public; unresolvable hosts fail closed.
-    check_base_url_host_public(parsed.host_str(), parsed.port_or_known_default())?;
-    Ok((api_key, base_url))
+    let pin = check_base_url_host_public(parsed.host_str(), parsed.port_or_known_default())?;
+    Ok((api_key, base_url, pin))
 }
 
 async fn call_llm(
@@ -1315,8 +1335,8 @@ async fn call_llm(
     system_prompt: &str,
     user_prompt: &str,
 ) -> Result<String, String> {
-    let (api_key, base_url) = require_api_key_and_base_url(config)?;
-    let client = http_client()?;
+    let (api_key, base_url, pin) = require_api_key_and_base_url(config)?;
+    let client = http_client(&pin)?;
     let model = config.effective_model();
     validate_model_name(config.provider, &model)?;
 
@@ -1447,8 +1467,8 @@ async fn call_llm(
 }
 
 pub async fn list_models(config: &AiConfig) -> Result<Vec<String>, String> {
-    let (api_key, base_url) = require_api_key_and_base_url(config)?;
-    let client = http_client()?;
+    let (api_key, base_url, pin) = require_api_key_and_base_url(config)?;
+    let client = http_client(&pin)?;
     let url = format!("{base_url}/models");
 
     let mut req = client.get(&url);
@@ -2334,6 +2354,10 @@ Notes:
         assert!(require_api_key_and_base_url(&cfg("https://172.16.0.9/v1")).is_err());
         assert!(require_api_key_and_base_url(&cfg("http://0.0.0.0:8080/v1")).is_err());
         assert!(require_api_key_and_base_url(&cfg("http://127.0.0.2:8080/v1")).is_err());
+        // ag1212: IPv4-mapped/compatible IPv6 forms judge by v4 rules.
+        assert!(require_api_key_and_base_url(&cfg("http://[::ffff:169.254.169.254]/latest")).is_err());
+        assert!(require_api_key_and_base_url(&cfg("https://[::ffff:10.0.0.1]/v1")).is_err());
+        assert!(require_api_key_and_base_url(&cfg("http://[::ffff:127.0.0.2]:8080/v1")).is_err());
         // Unresolvable hosts fail closed. (This sandbox's DNS is a
         // wildcard resolver, so the name uses a 64-char label, over
         // the 63-char DNS limit, which cannot resolve anywhere.)

@@ -1043,6 +1043,13 @@ impl DataStore {
         task.updated_at = Some(now);
         task.completed = false;
         task.completed_at = None;
+        // Delivery state must start empty (ag1212 #1, same rule batch
+        // create already enforces): a create payload carrying
+        // status="delivered" would skip the two-step delivery flow.
+        // Other kanban statuses (todo/progress/...) pass through.
+        if task.status.as_deref() == Some("delivered") {
+            task.status = None;
+        }
 
         let task_id = task.id.clone();
         self.push_undo("创建任务");
@@ -1057,6 +1064,11 @@ impl DataStore {
     }
 
     fn batch_create_tasks_inner(&mut self, mut tasks: Vec<Task>) -> Result<Vec<Task>, String> {
+        // ag1212: bound batch size so one call cannot balloon the data
+        // file / undo snapshot without limit (MCP caps tighter at 500).
+        if tasks.len() > 5000 {
+            return Err("批量创建一次最多 5000 个任务".to_string());
+        }
         // Pre-validate every item before push_undo so a bad item rejects
         // the whole batch with zero trace.
         for t in &mut tasks {
@@ -1701,11 +1713,16 @@ impl DataStore {
     }
 
     pub fn is_week_deleted(&self, week_id: &str) -> bool {
-        self.data.deleted_weekly_reports.iter().any(|id| id == week_id)
+        // Reports/tombstones are stored canonical ("2026-W07"); an
+        // unpadded lookup ("2026-W7") must resolve to the same week
+        // (ag1212), matching the write paths.
+        let key = Self::canonical_week_id(week_id).unwrap_or_else(|_| week_id.to_string());
+        self.data.deleted_weekly_reports.iter().any(|id| id == &key)
     }
 
     pub fn get_report(&self, week_id: &str) -> Option<WeeklyReport> {
-        self.data.weekly_reports.iter().find(|r| r.week_id == week_id).cloned()
+        let key = Self::canonical_week_id(week_id).unwrap_or_else(|_| week_id.to_string());
+        self.data.weekly_reports.iter().find(|r| r.week_id == key).cloned()
     }
 
     pub fn try_auto_weekly_report(&mut self) -> Vec<String> {
@@ -1826,6 +1843,14 @@ impl DataStore {
         let max = self.data.config.report_retention_weeks as usize;
         self.data.weekly_reports.sort_by(|a, b| b.week_id.cmp(&a.week_id));
         self.data.weekly_reports.truncate(max);
+        // ag1212: generating a week older than the retention window
+        // used to return Ok(report) while truncate silently dropped
+        // it. Fail loudly instead; the transaction rolls back.
+        if !self.data.weekly_reports.iter().any(|r| r.week_id == week_id) {
+            return Err(format!(
+                "周报 {week_id} 超出保留范围（最近 {max} 周），未生成"
+            ));
+        }
 
         Ok(report)
     }
@@ -2612,6 +2637,16 @@ impl DataStore {
                 !next.deleted_weekly_reports.contains(&r.week_id)
                     || imported_week_ids.contains(&r.week_id)
             });
+            // ag1212: a live imported report beats the tombstone, so
+            // drop the tombstone too — a week must not be both live
+            // and tombstoned after the merge.
+            let live_week_ids: HashSet<String> = next
+                .weekly_reports
+                .iter()
+                .map(|r| r.week_id.clone())
+                .collect();
+            next.deleted_weekly_reports
+                .retain(|id| !live_week_ids.contains(id));
             Self::validate_tasks(&next.tasks, self.max_task_level)?;
             self.data = next;
         }

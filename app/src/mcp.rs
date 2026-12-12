@@ -357,22 +357,34 @@ fn optional_str(args: &Value, field: &str) -> Result<Option<String>, String> {
 }
 
 pub fn execute_tool(store: &mut DataStore, name: &str, args: Value, ctx: &CallerContext) -> Result<Value, String> {
+    // ag1212: fail closed in the executor itself, not only in
+    // handle_rpc — CallerContext's contract is that any direct
+    // caller (desktop stdio, tests, future entry points) is gated.
+    if is_write_tool(name) {
+        if ctx.scope == McpScope::Read {
+            return Err("MCP token with 'read' scope cannot execute write tools".to_string());
+        }
+        if ctx.is_archived {
+            return Err("workspace is archived".to_string());
+        }
+    }
     match name {
         "get_tasks" => {
             // Invalid filters fail loudly instead of silently falling
             // back to defaults (dbg5 #8).
-            let status = args.get("status").and_then(|v| v.as_str()).unwrap_or("active");
+            let status_owned = optional_str(&args, "status")?;
+            let status = status_owned.as_deref().unwrap_or("active");
             if !matches!(status, "active" | "completed" | "all") {
                 return Err("status must be one of: active, completed, all".to_string());
             }
-            let keyword = args.get("keyword").and_then(|v| v.as_str());
-            let priority = args.get("priority").and_then(|v| v.as_str());
-            if let Some(p) = priority {
+            let keyword = optional_str(&args, "keyword")?;
+            let priority = optional_str(&args, "priority")?;
+            if let Some(p) = priority.as_deref() {
                 if !matches!(p, "p0" | "p1" | "p2") {
                     return Err("priority must be one of: p0, p1, p2".to_string());
                 }
             }
-            let parent_id = args.get("parentId").and_then(|v| v.as_str());
+            let parent_id = optional_str(&args, "parentId")?;
             let limit = match args.get("limit") {
                 None | Some(Value::Null) => 50usize,
                 Some(v) => match v.as_u64() {
@@ -387,7 +399,7 @@ pub fn execute_tool(store: &mut DataStore, name: &str, args: Value, ctx: &Caller
                 _ => store.get_active_tasks(),
             };
 
-            if let Some(kw) = keyword {
+            if let Some(kw) = keyword.as_deref() {
                 let kw_lower = kw.to_lowercase();
                 tasks.retain(|t| {
                     t.content.to_lowercase().contains(&kw_lower)
@@ -395,11 +407,11 @@ pub fn execute_tool(store: &mut DataStore, name: &str, args: Value, ctx: &Caller
                 });
             }
 
-            if let Some(p) = priority {
+            if let Some(p) = priority.as_deref() {
                 tasks.retain(|t| t.priority.as_deref() == Some(p));
             }
 
-            if let Some(pid) = parent_id {
+            if let Some(pid) = parent_id.as_deref() {
                 if pid == "root" {
                     tasks.retain(|t| t.parent_id.is_none());
                 } else {
@@ -413,10 +425,18 @@ pub fn execute_tool(store: &mut DataStore, name: &str, args: Value, ctx: &Caller
         }
         "get_task_tree" => {
             let active = store.get_active_tasks();
+            // ag1212: an active task whose parent is not itself active
+            // (completed/missing) is a root here, not silently dropped.
+            let active_ids: std::collections::HashSet<&str> =
+                active.iter().map(|t| t.id.as_str()).collect();
             let mut visited = std::collections::HashSet::new();
             let mut roots = Vec::new();
             for t in &active {
-                if t.parent_id.is_none() {
+                if t.parent_id
+                    .as_deref()
+                    .map(|pid| !active_ids.contains(pid))
+                    .unwrap_or(true)
+                {
                     roots.push(build_tree_node(t, &active, &mut visited, 0));
                 }
             }
@@ -450,10 +470,34 @@ pub fn execute_tool(store: &mut DataStore, name: &str, args: Value, ctx: &Caller
         }
         "batch_create_tasks" => {
             let arr = args.get("tasks").and_then(|v| v.as_array()).ok_or("tasks array is required")?;
+            if arr.len() > 500 {
+                return Err("tasks must contain at most 500 entries".to_string());
+            }
+            // ag1212: build tasks from allowlisted fields like
+            // create_task does — direct Task deserialization let
+            // callers inject extra{createdBy,assignees,...},
+            // createdAt and order. id/parentId stay so intra-batch
+            // parent linking keeps working (store validates ids).
             let mut to_create = Vec::new();
             for item in arr {
-                let t: Task = serde_json::from_value(item.clone()).map_err(|e| e.to_string())?;
-                to_create.push(t);
+                let content = item.get("content").and_then(|v| v.as_str())
+                    .ok_or("each task requires content")?;
+                to_create.push(Task {
+                    id: optional_str(item, "id")?.unwrap_or_default(),
+                    content: content.to_string(),
+                    deadline: optional_str(item, "deadline")?,
+                    start_date: optional_str(item, "startDate")?,
+                    notes: optional_str(item, "notes")?,
+                    priority: optional_str(item, "priority")?,
+                    status: None,
+                    parent_id: optional_str(item, "parentId")?,
+                    order: None,
+                    completed: false,
+                    completed_at: None,
+                    created_at: None,
+                    updated_at: None,
+                    extra: std::collections::HashMap::new(),
+                });
             }
             let res = store.batch_create_tasks(to_create)?;
             Ok(json!({ "createdCount": res.len(), "tasks": res }))
@@ -487,7 +531,8 @@ pub fn execute_tool(store: &mut DataStore, name: &str, args: Value, ctx: &Caller
             let active = store.get_active_tasks();
             // Optional caller-supplied "today" (YYYY-MM-DD); defaults
             // to the server-local date (dbg5 #13).
-            let today = match args.get("today").and_then(|v| v.as_str()) {
+            let today_owned = optional_str(&args, "today")?;
+            let today = match today_owned.as_deref() {
                 Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d")
                     .map_err(|_| "today must be YYYY-MM-DD".to_string())?,
                 None => Local::now().naive_local().date(),
@@ -545,7 +590,7 @@ pub fn execute_tool(store: &mut DataStore, name: &str, args: Value, ctx: &Caller
             Ok(json!(data))
         }
         "get_weekly_report" => {
-            let week_id = args.get("weekId").and_then(|v| v.as_str()).map(|s| s.to_string())
+            let week_id = optional_str(&args, "weekId")?
                 .unwrap_or_else(DataStore::current_week_id);
             let week_id = DataStore::canonical_week_id(&week_id)?;
 
@@ -555,13 +600,23 @@ pub fn execute_tool(store: &mut DataStore, name: &str, args: Value, ctx: &Caller
                 // A deleted week must stay deleted; only an explicit
                 // reports_generate in the app may recreate it.
                 Err(format!("Weekly report '{}' was deleted", week_id))
+            } else if ctx.scope == McpScope::Read || ctx.is_archived {
+                // ag1212: generating a missing report is a WRITE (it
+                // persists, and retention truncation can evict other
+                // reports) — a read-scoped token or an archived
+                // workspace must not trigger it via this read tool.
+                Err(format!(
+                    "Weekly report '{}' does not exist (read-only access cannot generate it)",
+                    week_id
+                ))
             } else {
                 let rep = store.generate_report(&week_id)?;
                 Ok(json!(rep))
             }
         }
         "manage_notes" => {
-            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+            let action_owned = optional_str(&args, "action")?;
+            let action = action_owned.as_deref().unwrap_or("list");
             match action {
                 "list" => {
                     let notes = store.get_notes();
@@ -677,10 +732,11 @@ pub fn execute_tool(store: &mut DataStore, name: &str, args: Value, ctx: &Caller
             }
         }
         "list_messages" => {
-            let include = args
-                .get("includeDeleted")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let include = match args.get("includeDeleted") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err("includeDeleted must be a boolean".to_string()),
+            };
             Ok(json!(store.list_messages(include)))
         }
         "post_message" => {

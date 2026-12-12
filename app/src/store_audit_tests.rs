@@ -832,3 +832,91 @@ fn auto_plan_batch_and_wide_tree_preserve_existing_date_semantics() {
     assert_eq!(s2.get_task("p").unwrap().start_date.as_deref(), Some("2026-11-10"));
     assert_eq!(s2.get_task("p").unwrap().deadline.as_deref(), Some("2026-11-20"));
 }
+
+#[test]
+fn ag1212_create_strips_delivered_status_but_keeps_kanban_status() {
+    let mut fixture = TestStore::new();
+    let s = &mut fixture.0;
+    let t: Task = serde_json::from_value(
+        json!({"id": "d1", "content": "x", "status": "delivered"}),
+    )
+    .unwrap();
+    let created = s.create_task(t).unwrap();
+    assert_eq!(created.status, None);
+    let t2: Task = serde_json::from_value(
+        json!({"id": "d2", "content": "y", "status": "progress"}),
+    )
+    .unwrap();
+    assert_eq!(s.create_task(t2).unwrap().status.as_deref(), Some("progress"));
+}
+
+#[test]
+fn ag1212_week_lookup_canonicalizes_and_old_week_generate_fails_loudly() {
+    let mut fixture = TestStore::new();
+    let s = &mut fixture.0;
+    s.generate_report("2026-W07").unwrap();
+    assert!(s.get_report("2026-W7").is_some());
+    // Retention default keeps only recent weeks once newer ones exist:
+    // fill past retention, then an ancient week must error, not Ok-drop.
+    for w in 8..=30 {
+        let _ = s.generate_report(&format!("2026-W{w:02}"));
+    }
+    assert!(s.generate_report("2020-W01").is_err());
+    assert!(s.get_report("2020-W01").is_none());
+}
+
+#[test]
+fn ag1212_merge_import_live_report_clears_tombstone() {
+    let mut fixture = TestStore::new();
+    let s = &mut fixture.0;
+    s.generate_report("2026-W10").unwrap();
+    s.delete_report("2026-W10").unwrap();
+    assert!(s.is_week_deleted("2026-W10"));
+    let snap = json!({
+        "tasks": [],
+        "weeklyReports": [{
+            "weekId": "2026-W10", "startDate": "2026-03-02", "endDate": "2026-03-08",
+            "generatedAt": "2026-03-09T00:00:00Z", "count": 0, "entries": []
+        }],
+        "deletedWeeklyReports": []
+    });
+    s.import_snapshot(snap, "merge").unwrap();
+    assert!(s.get_report("2026-W10").is_some());
+    assert!(!s.is_week_deleted("2026-W10"));
+}
+
+#[test]
+fn ag1212_failed_reorder_rolls_back_via_transaction() {
+    // reorder_tasks_inner mutates before validating, but the public
+    // wrapper runs inside transaction(), which restores data and the
+    // undo stack on Err — a failed reorder leaves zero trace.
+    let mut fixture = TestStore::new();
+    let s = &mut fixture.0;
+    s.create_task(task("a", None)).unwrap();
+    s.create_task(task("b", None)).unwrap();
+    let undo_len = s.undo_stack.len();
+    assert!(s
+        .reorder_tasks(vec![
+            json!({"id": "a", "parentId": "b", "order": 99}),
+            json!({"id": "missing", "order": 1}),
+        ])
+        .is_err());
+    assert_eq!(s.get_task("a").unwrap().parent_id, None);
+    assert_eq!(s.undo_stack.len(), undo_len);
+}
+
+#[test]
+fn ag1212_import_rejects_duplicate_task_ids() {
+    // validate_tasks rejects duplicate ids, so a snapshot carrying
+    // two tasks with the same id cannot be imported in any mode.
+    let mut fixture = TestStore::new();
+    let s = &mut fixture.0;
+    s.create_task(task("keep", None)).unwrap();
+    let snap = json!({"tasks": [task("dup", None), task("dup", None)], "notes": []});
+    assert!(s.import_snapshot(snap.clone(), "replace").is_err());
+    assert!(s.get_task("keep").is_some());
+    assert!(s.get_task("dup").is_none());
+    // Merge dedups by id instead of erroring: exactly one survives.
+    s.import_snapshot(snap, "merge").unwrap();
+    assert_eq!(s.data.tasks.iter().filter(|t| t.id == "dup").count(), 1);
+}

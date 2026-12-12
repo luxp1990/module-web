@@ -37,52 +37,30 @@ fn set_dir_0700(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Advisory migration lock (dbg3 #7): `.migration.lock` created with
-/// O_EXCL so two concurrent startups cannot both migrate and orphan a
-/// `workspaces/<id>` directory. A lock older than 10 minutes is treated
-/// as stale (crash) and reclaimed. Removed on drop.
+/// Advisory migration lock (dbg3 #7, hardened ag1212): an OS file
+/// lock on `.migration.lock` so two concurrent startups cannot both
+/// migrate and orphan a `workspaces/<id>` directory. The previous
+/// O_EXCL + stale-unlink scheme had a TOCTOU window where a second
+/// process could unlink the first's fresh lock; an OS lock is
+/// released automatically if the holder crashes, so no stale
+/// reclaim is needed. The lock file itself is left in place.
 struct MigrationLock {
-    path: PathBuf,
+    _file: std::fs::File,
 }
 
 impl MigrationLock {
     fn acquire(data_dir: &Path) -> Result<Self, String> {
-        use std::io::Write as _;
         let path = data_dir.join(".migration.lock");
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut f) => {
-                    let _ = writeln!(f, "{}", std::process::id());
-                    return Ok(Self { path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .map(|t| t.elapsed().map(|d| d.as_secs() > 600).unwrap_or(false))
-                        .unwrap_or(false);
-                    if stale {
-                        let _ = std::fs::remove_file(&path);
-                        continue;
-                    }
-                    return Err(
-                        "Another migration is already in progress (.migration.lock exists)"
-                            .to_string(),
-                    );
-                }
-                Err(e) => return Err(format!("Failed acquiring migration lock: {}", e)),
-            }
-        }
-        Err("Another migration is already in progress (.migration.lock exists)".to_string())
-    }
-}
-
-impl Drop for MigrationLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("Failed acquiring migration lock: {}", e))?;
+        file.try_lock().map_err(|_| {
+            "Another migration is already in progress (.migration.lock held)".to_string()
+        })?;
+        Ok(Self { _file: file })
     }
 }
 
@@ -206,6 +184,18 @@ pub fn migrate_v1_to_v2(data_dir: &Path) -> Result<MigrationReport, String> {
     std::fs::create_dir_all(data_dir)
         .map_err(|e| format!("Failed creating data dir: {}", e))?;
     let _migration_lock = MigrationLock::acquire(data_dir)?;
+    // ag1212: re-check under the lock — a concurrent startup may have
+    // completed the migration between our meta.json check above and
+    // acquiring the lock; re-running would overwrite meta.json with
+    // fresh ids and orphan the first workspace directory.
+    if meta_path.exists() {
+        return Ok(MigrationReport {
+            migrated: false,
+            backup_dir: None,
+            workspace_id: None,
+            user_id: None,
+        });
+    }
 
     let ts = chrono::Utc::now().timestamp();
     let backups_root = data_dir.join("backups");
@@ -372,6 +362,12 @@ pub fn migrate_v1_to_v2(data_dir: &Path) -> Result<MigrationReport, String> {
                         "base_url" => "baseUrl",
                         other => other,
                     };
+                    // ag1212: a null optional field must not block a
+                    // later candidate file's real value, nor abort the
+                    // whole migration in validate_ai_secrets_shape.
+                    if v.is_null() {
+                        continue;
+                    }
                     map.entry(canon.to_string()).or_insert_with(|| v.clone());
                 }
             }
